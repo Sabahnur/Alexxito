@@ -1,8 +1,9 @@
 // Service worker: guarda la app para que funcione sin conexión.
-const CACHE = 'recetario-v1';
+const CACHE = 'recetario-v2';
 const SHELL = [
   './', './index.html', './styles.css', './manifest.webmanifest',
-  './js/app.js', './js/db.js', './js/parser.js',
+  './js/app.js', './js/db.js', './js/parser.js', './js/store.js', './js/firebase-config.js',
+  './vendor/firebase.js',
   './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png',
 ];
 

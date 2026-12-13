@@ -1,4 +1,7 @@
-import { db, settings, newId } from './db.js';
+import {
+  db, settings, newId, localDb, cloudEnabled, initStore, currentUser, onRemoteChange, onAuthChange,
+  onSyncError, signIn, signUp, resetPassword, logOut, authMessage,
+} from './store.js';
 import {
   parseRecipeText, scaleSegments, linesToItems, itemsToLines, emptyRecipe, youtubeId,
   recipeToText, geminiPrompt, formatNumber,
@@ -18,6 +21,7 @@ const norm = s => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ
 const go = hash => { location.hash = hash; };
 
 function toast(msg) {
+  document.querySelectorAll('.toast').forEach(x => x.remove());
   const t = document.createElement('div');
   t.className = 'toast';
   t.textContent = msg;
@@ -57,8 +61,11 @@ function header(title, { back = null, actions = '' } = {}) {
 }
 
 // ---------------------------------------------------------------- lista
+const TRASH_DAYS = 30;
+const live = list => list.filter(r => !r.deletedAt);
+
 async function renderList() {
-  const all = await db.all();
+  const all = live(await db.all());
   const f = state.filter;
   const cats = settings.categories;
   const tagCount = {};
@@ -205,7 +212,7 @@ function renderImport(prefill = {}) {
 async function renderRecipe(id, cached = null) {
   // con la receta en memoria se redibuja sin esperas (evita perder toques rápidos)
   const r = cached ?? await db.get(id);
-  if (!r) { go('#/'); return; }
+  if (!r || r.deletedAt) { go('#/'); return; }
   if (state.view.target?.id !== id) state.view = { target: { id, n: r.servings || 1 }, done: new Set(), stepDone: new Set() };
   const v = state.view;
   const base = r.servings || null;
@@ -286,8 +293,9 @@ async function renderRecipe(id, cached = null) {
     if (navigator.share) { try { await navigator.share({ title: r.title, text }); } catch { /* cancelado */ } } else if (await copy(text)) toast('Receta copiada como texto');
   };
   document.getElementById('del').onclick = async () => {
-    if (!confirm(`¿Eliminar “${r.title}”? No se puede deshacer.`)) return;
-    await db.remove(id); toast('Receta eliminada'); go('#/');
+    if (!confirm(`¿Mover “${r.title}” a la papelera? Podrás recuperarla durante ${TRASH_DAYS} días desde Ajustes.`)) return;
+    await db.put({ ...r, deletedAt: Date.now(), updatedAt: Date.now() });
+    toast('Receta movida a la papelera'); go('#/');
   };
   const wake = document.getElementById('wake');
   if (wake) wake.onclick = async () => {
@@ -393,7 +401,7 @@ async function renderEdit(id) {
   document.getElementById('photo').onchange = async e => {
     const f = e.target.files[0]; if (!f) return;
     try {
-      image = await resizeImage(f, 1000);
+      image = await resizeImage(f, 900);
       const p = document.getElementById('preview'); p.src = image; p.hidden = false;
       document.getElementById('nophoto').hidden = false;
     } catch { toast('No se pudo cargar la imagen'); }
@@ -439,7 +447,7 @@ function resizeImage(file, max) {
       c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
       c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url);
-      resolve(c.toDataURL('image/jpeg', 0.82));
+      resolve(c.toDataURL('image/jpeg', 0.78));
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('imagen')); };
     img.src = url;
@@ -448,7 +456,10 @@ function resizeImage(file, max) {
 
 // ---------------------------------------------------------------- ajustes
 async function renderSettings() {
-  const all = await db.all();
+  const everything = await db.all();
+  const all = live(everything);
+  const trash = everything.filter(r => r.deletedAt).sort((a, b) => b.deletedAt - a.deletedAt);
+  const user = currentUser();
   const cats = settings.categories;
   let persisted = null;
   try { persisted = await navigator.storage?.persisted?.(); } catch { /* sin soporte */ }
@@ -456,6 +467,15 @@ async function renderSettings() {
   $app.innerHTML = `
     ${header('Ajustes', { back: '#/' })}
     <main class="form">
+      <section class="panel">
+        <h2>Cuenta</h2>
+        ${cloudEnabled && user ? `<p>Conectado como <strong>${esc(user.email)}</strong>.</p>
+          <p class="hint">Tus recetas se guardan en tu cuenta y se sincronizan entre dispositivos. Sin conexión puedes seguir usando la app: los cambios se suben al recuperarla.</p>
+          <p class="hint small" id="netstate">${navigator.onLine ? 'Estado: con conexión.' : 'Estado: sin conexión. Los cambios se subirán al reconectar.'}</p>
+          <button class="btn ghost" id="logout">Cerrar sesión</button>`
+        : '<p class="hint">Modo local: las recetas solo se guardan en este dispositivo. Para tener cuenta con email y guardarlas en la nube hay que configurar Firebase (ver CONFIGURAR-FIREBASE.md).</p>'}
+      </section>
+
       <section class="panel">
         <h2>Categorías</h2>
         <ul class="catlist">
@@ -467,12 +487,23 @@ async function renderSettings() {
 
       <section class="panel">
         <h2>Copia de seguridad</h2>
-        <p class="hint">Tus ${all.length} recetas se guardan solo en este dispositivo y en este navegador. Si borras los datos del navegador o desinstalas la app, se pierden. Exporta una copia de vez en cuando y guárdala, por ejemplo, en Google Drive.</p>
-        ${persisted === false ? '<p class="hint small">El navegador aún no garantiza conservar los datos. Instalar la app en la pantalla de inicio lo suele activar.</p>' : ''}
+        ${cloudEnabled
+          ? `<p class="hint">Tienes ${all.length} recetas en tu cuenta. Como copia adicional, independiente de la nube, puedes exportarlas a un archivo y guardarlo, por ejemplo, en Google Drive.</p>`
+          : `<p class="hint">Tus ${all.length} recetas se guardan solo en este dispositivo y en este navegador. Si borras los datos del navegador o desinstalas la app, se pierden. Exporta una copia de vez en cuando y guárdala, por ejemplo, en Google Drive.</p>
+        ${persisted === false ? '<p class="hint small">El navegador aún no garantiza conservar los datos. Instalar la app en la pantalla de inicio lo suele activar.</p>' : ''}`}
         <div class="row">
           <button class="btn primary" id="export">Exportar copia</button>
           <label class="btn ghost file">Importar copia<input id="import" type="file" accept="application/json,.json" hidden></label>
         </div>
+      </section>
+
+      <section class="panel">
+        <h2>Papelera</h2>
+        ${trash.length ? `<p class="hint">Las recetas se borran definitivamente ${TRASH_DAYS} días después de enviarlas aquí.</p>
+        <ul class="catlist">${trash.map(r => `<li><span>${esc(r.title || 'Sin título')} <small>${daysLeft(r)} d</small></span>
+          <span><button class="btn ghost small" data-restore="${esc(r.id)}">Recuperar</button>
+          <button class="icon-btn" data-purge="${esc(r.id)}" aria-label="Borrar definitivamente">✕</button></span></li>`).join('')}</ul>`
+        : '<p class="hint">Vacía.</p>'}
       </section>
 
       <section class="panel">
@@ -507,7 +538,7 @@ async function renderSettings() {
     save([...cats, n]);
   };
   document.getElementById('export').onclick = () => {
-    const data = { app: 'recetario', version: 1, exportedAt: new Date().toISOString(), categories: cats, recipes: all };
+    const data = { app: 'recetario', version: 1, exportedAt: new Date().toISOString(), categories: cats, recipes: everything };
     const blob = new Blob([JSON.stringify(data)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -521,7 +552,7 @@ async function renderSettings() {
       const data = JSON.parse(await f.text());
       if (!Array.isArray(data.recipes)) throw new Error('formato');
       const valid = data.recipes.filter(r => r && r.id && typeof r.title === 'string');
-      const existing = new Set(all.map(r => r.id));
+      const existing = new Set(everything.map(r => r.id));
       const dup = valid.filter(r => existing.has(r.id)).length;
       if (!confirm(`Se importarán ${valid.length} receta(s).${dup ? ` ${dup} ya existen y se sustituirán por la versión de la copia.` : ''} ¿Continuar?`)) return;
       await db.putMany(valid);
@@ -531,6 +562,99 @@ async function renderSettings() {
     } catch { toast('El archivo no es una copia válida de Recetario'); }
   };
   document.getElementById('copyprompt').onclick = async () => { await copy(geminiPrompt()); toast('Instrucción copiada'); };
+  $app.querySelectorAll('[data-restore]').forEach(b => b.onclick = async () => {
+    const r = trash.find(x => x.id === b.dataset.restore);
+    const { deletedAt, ...rest } = r;
+    await db.put({ ...rest, updatedAt: Date.now() });
+    toast('Receta recuperada'); renderSettings();
+  });
+  $app.querySelectorAll('[data-purge]').forEach(b => b.onclick = async () => {
+    const r = trash.find(x => x.id === b.dataset.purge);
+    if (!confirm(`¿Borrar “${r.title}” definitivamente? No se puede deshacer.`)) return;
+    await db.remove(r.id); renderSettings();
+  });
+  const lo = document.getElementById('logout');
+  if (lo) lo.onclick = async () => {
+    if (!confirm('¿Cerrar sesión en este dispositivo? Tus recetas siguen guardadas en tu cuenta.')) return;
+    await logOut();
+  };
+}
+
+function daysLeft(r) {
+  return Math.max(0, TRASH_DAYS - Math.floor((Date.now() - r.deletedAt) / 86400000));
+}
+
+async function purgeTrash() {
+  const old = (await db.all()).filter(r => r.deletedAt && daysLeft(r) === 0);
+  for (const r of old) await db.remove(r.id);
+}
+
+// ---------------------------------------------------------------- acceso
+function renderLogin(mode = 'login') {
+  const signup = mode === 'signup';
+  $app.innerHTML = `
+    <main class="form auth">
+      <div class="auth-head">
+        <img src="icons/icon.svg" alt="" width="72" height="72">
+        <h1>Recetario</h1>
+        <p class="hint">${signup ? 'Crea tu cuenta para guardar tus recetas en la nube.' : 'Entra para ver tus recetas.'}</p>
+      </div>
+      <form class="panel" id="authform" novalidate>
+        <label>Email<input id="email" type="email" autocomplete="email" inputmode="email" required></label>
+        <label>Contraseña<input id="pass" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="6" required></label>
+        ${signup ? '<label>Repite la contraseña<input id="pass2" type="password" autocomplete="new-password" required></label>' : ''}
+        <p class="error" id="err" role="alert"></p>
+        <button class="btn primary wide" id="submit">${signup ? 'Crear cuenta' : 'Entrar'}</button>
+        ${signup ? '' : '<button type="button" class="link" id="forgot">He olvidado mi contraseña</button>'}
+      </form>
+      <p class="center">${signup ? '¿Ya tienes cuenta?' : '¿Primera vez?'} <button class="link" id="switch">${signup ? 'Entrar' : 'Crear cuenta'}</button></p>
+    </main>`;
+  const err = document.getElementById('err');
+  const email = () => document.getElementById('email').value.trim();
+  document.getElementById('switch').onclick = () => renderLogin(signup ? 'login' : 'signup');
+  document.getElementById('authform').onsubmit = async e => {
+    e.preventDefault();
+    err.textContent = '';
+    const pass = document.getElementById('pass').value;
+    if (signup && pass !== document.getElementById('pass2').value) { err.textContent = 'Las contraseñas no coinciden.'; return; }
+    const btn = document.getElementById('submit');
+    btn.disabled = true; btn.textContent = 'Un momento…';
+    try {
+      if (signup) await signUp(email(), pass); else await signIn(email(), pass);
+    } catch (ex) {
+      err.textContent = authMessage(ex);
+      btn.disabled = false; btn.textContent = signup ? 'Crear cuenta' : 'Entrar';
+    }
+  };
+  const forgot = document.getElementById('forgot');
+  if (forgot) forgot.onclick = async () => {
+    err.textContent = '';
+    if (!email()) { err.textContent = 'Escribe tu email y vuelve a pulsar.'; return; }
+    try {
+      await resetPassword(email());
+      toast('Si el email tiene cuenta, recibirás un enlace para cambiar la contraseña');
+    } catch (ex) { err.textContent = authMessage(ex); }
+  };
+}
+
+// Recetas guardadas en modo local antes de tener cuenta: se ofrecen para subirlas.
+async function offerMigration() {
+  const user = currentUser();
+  const flag = `recetario.migrated.${user.uid}`;
+  if (localStorage.getItem(flag)) return;
+  let local = [];
+  try { local = await localDb.all(); } catch { /* sin datos locales */ }
+  if (!local.length) { localStorage.setItem(flag, '1'); return; }
+  if (confirm(`Hay ${local.length} receta(s) guardadas solo en este dispositivo. ¿Subirlas a tu cuenta?`)) {
+    const existing = new Set((await db.all()).map(r => r.id));
+    await db.putMany(local.filter(r => !existing.has(r.id)));
+    const cats = settings.categories;
+    let localCats = [];
+    try { localCats = JSON.parse(localStorage.getItem('recetario.categories')) || []; } catch { /* nada */ }
+    settings.categories = [...new Set([...cats, ...localCats, ...local.flatMap(r => r.categories || [])])];
+    toast(`${local.length} receta(s) subidas a tu cuenta`);
+  }
+  localStorage.setItem(flag, '1');
 }
 
 // ---------------------------------------------------------------- compartir desde otras apps
@@ -560,6 +684,7 @@ function handleShare() {
 
 // ---------------------------------------------------------------- rutas
 async function route() {
+  if (cloudEnabled && !currentUser()) return renderLogin();
   const h = location.hash.replace(/^#/, '') || '/';
   const parts = h.split('/').filter(Boolean);
   window.scrollTo(0, 0);
@@ -584,8 +709,40 @@ document.addEventListener('visibilitychange', async () => {
   }
 });
 
-handleShare();
-route();
+async function start() {
+  handleShare();
+  try {
+    await initStore();
+  } catch (e) {
+    console.error(e);
+    $app.innerHTML = '<p class="loading">No se ha podido iniciar la conexión con la nube. Revisa la configuración de Firebase.</p>';
+    return;
+  }
+  onAuthChange(async u => {
+    if (u) { await offerMigration(); purgeTrash(); }
+    route();
+  });
+  onRemoteChange(() => {
+    // cambios llegados desde otro dispositivo: se refrescan la lista y la receta abierta
+    const h = location.hash;
+    if (!h || h === '#/' || h.startsWith('#/r/')) route();
+  });
+  let lastErr = 0;
+  onSyncError(e => {
+    if (Date.now() - lastErr < 10000) return;
+    lastErr = Date.now();
+    toast(e?.code === 'permission-denied' ? 'Sin permiso para guardar: revisa las reglas de Firebase' : 'Error al sincronizar con la nube');
+  });
+  window.addEventListener('online', () => document.getElementById('netstate')?.replaceChildren('Estado: con conexión.'));
+  window.addEventListener('offline', () => document.getElementById('netstate')?.replaceChildren('Estado: sin conexión. Los cambios se subirán al reconectar.'));
+  if (!cloudEnabled || currentUser()) {
+    if (cloudEnabled) await offerMigration();
+    purgeTrash();
+  }
+  route();
+}
+
+start();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch(() => { /* sin conexión segura: la app funciona igual */ });
